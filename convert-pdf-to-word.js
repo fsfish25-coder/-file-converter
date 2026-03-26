@@ -1,35 +1,48 @@
-// netlify/functions/convert-pdf-to-word.js
-// Serverless function: PDF → Word (.docx)
-// Uses LibreOffice headless or pdf2docx (Python) as fallback
+const https = require('https');
 
-const { execSync } = require('child_process');
-const fs   = require('fs');
-const path = require('path');
-const os   = require('os');
-
-function parseMultipart(body, boundary) {
+function parseMultipart(buf, boundary) {
   const parts = [];
-  const boundaryBuf = Buffer.from('--' + boundary);
-  let buf = Buffer.isBuffer(body) ? body : Buffer.from(body, 'base64');
-
-  let start = buf.indexOf(boundaryBuf) + boundaryBuf.length + 2;
-
+  const sep   = Buffer.from('--' + boundary);
+  let start   = buf.indexOf(sep) + sep.length + 2;
   while (start < buf.length) {
-    const end = buf.indexOf(boundaryBuf, start);
+    const end = buf.indexOf(sep, start);
     if (end === -1) break;
-
-    const part     = buf.slice(start, end - 2);
+    const part      = buf.slice(start, end - 2);
     const headerEnd = part.indexOf('\r\n\r\n');
     const headers   = part.slice(0, headerEnd).toString();
     const data      = part.slice(headerEnd + 4);
-
     const nameMatch = headers.match(/name="([^"]+)"/);
     const fileMatch = headers.match(/filename="([^"]+)"/);
-
     parts.push({ name: nameMatch?.[1], filename: fileMatch?.[1], data });
-    start = end + boundaryBuf.length + 2;
+    start = end + sep.length + 2;
   }
   return parts;
+}
+
+function httpsReq(urlStr, options = {}, body = null) {
+  return new Promise((resolve, reject) => {
+    const url = new URL(urlStr);
+    const req = https.request(url, options, (res) => {
+      const chunks = [];
+      res.on('data', c => chunks.push(c));
+      res.on('end', () => resolve({ status: res.statusCode, body: Buffer.concat(chunks) }));
+    });
+    req.on('error', reject);
+    if (body) req.write(body);
+    req.end();
+  });
+}
+
+function ccAPI(method, path, payload, apiKey) {
+  const body = payload ? Buffer.from(JSON.stringify(payload)) : null;
+  return httpsReq('https://api.cloudconvert.com' + path, {
+    method,
+    headers: {
+      'Authorization': 'Bearer ' + apiKey,
+      'Content-Type':  'application/json',
+      ...(body ? { 'Content-Length': body.length } : {}),
+    },
+  }, body).then(r => ({ status: r.status, data: JSON.parse(r.body.toString()) }));
 }
 
 exports.handler = async (event) => {
@@ -37,83 +50,91 @@ exports.handler = async (event) => {
     return { statusCode: 405, body: JSON.stringify({ error: 'Method Not Allowed' }) };
   }
 
-  const contentType   = event.headers['content-type'] || '';
-  const boundaryMatch = contentType.match(/boundary=(.+)/);
-  if (!boundaryMatch) {
-    return { statusCode: 400, body: JSON.stringify({ error: 'Missing multipart boundary' }) };
+  const apiKey = process.env.CLOUDCONVERT_API_KEY;
+  if (!apiKey) {
+    return { statusCode: 500, body: JSON.stringify({ error: 'مفتاح API غير موجود في إعدادات Netlify' }) };
   }
 
-  const boundary = boundaryMatch[1].trim();
-  const bodyBuf  = Buffer.from(event.body, event.isBase64Encoded ? 'base64' : 'utf8');
-  const parts    = parseMultipart(bodyBuf, boundary);
+  const ct = event.headers['content-type'] || '';
+  const bm = ct.match(/boundary=(.+)/);
+  if (!bm) return { statusCode: 400, body: JSON.stringify({ error: 'طلب غير صحيح' }) };
 
+  const buf      = Buffer.from(event.body, event.isBase64Encoded ? 'base64' : 'utf8');
+  const parts    = parseMultipart(buf, bm[1].trim());
   const filePart = parts.find(p => p.name === 'file');
-  if (!filePart || !filePart.filename) {
-    return { statusCode: 400, body: JSON.stringify({ error: 'No file uploaded' }) };
-  }
+
+  if (!filePart?.filename) return { statusCode: 400, body: JSON.stringify({ error: 'لم يتم رفع أي ملف' }) };
 
   if (!filePart.filename.toLowerCase().endsWith('.pdf')) {
-    return { statusCode: 400, body: JSON.stringify({ error: 'Only PDF files are supported' }) };
+    return { statusCode: 400, body: JSON.stringify({ error: 'يُقبل فقط ملفات PDF' }) };
   }
 
-  const tmpDir     = fs.mkdtempSync(path.join(os.tmpdir(), 'conv-'));
-  const inputPath  = path.join(tmpDir, 'input.pdf');
-  const outputPath = path.join(tmpDir, 'input.docx');
-
   try {
-    fs.writeFileSync(inputPath, filePart.data);
+    // 1. إنشاء مهمة التحويل
+    const jobRes = await ccAPI('POST', '/v2/jobs', {
+      tasks: {
+        'upload-file':  { operation: 'import/upload' },
+        'convert-file': { operation: 'convert', input: 'upload-file', output_format: 'docx' },
+        'export-file':  { operation: 'export/url', input: 'convert-file' },
+      },
+    }, apiKey);
 
-    // Strategy 1: LibreOffice
-    let converted = false;
-    try {
-      execSync(
-        `libreoffice --headless --convert-to docx --outdir "${tmpDir}" "${inputPath}"`,
-        { timeout: 55000, stdio: 'pipe' }
-      );
-      converted = fs.existsSync(outputPath);
-    } catch (_) {}
+    if (jobRes.status !== 201) throw new Error('فشل إنشاء مهمة التحويل');
 
-    // Strategy 2: pdf2docx (Python pip package)
-    if (!converted) {
-      try {
-        execSync(
-          `python3 -c "from pdf2docx import Converter; cv=Converter('${inputPath}'); cv.convert('${outputPath}'); cv.close()"`,
-          { timeout: 55000, stdio: 'pipe' }
-        );
-        converted = fs.existsSync(outputPath);
-      } catch (_) {}
+    const job        = jobRes.data.data;
+    const uploadTask = job.tasks.find(t => t.name === 'upload-file');
+    const uploadUrl  = uploadTask.result.form.url;
+    const uploadParams = uploadTask.result.form.parameters;
+
+    // 2. رفع الملف
+    const b2 = '----Boundary' + Date.now();
+    let formParts = '';
+    for (const [k, v] of Object.entries(uploadParams)) {
+      formParts += `--${b2}\r\nContent-Disposition: form-data; name="${k}"\r\n\r\n${v}\r\n`;
+    }
+    const fileHeader = `--${b2}\r\nContent-Disposition: form-data; name="file"; filename="${filePart.filename}"\r\nContent-Type: application/pdf\r\n\r\n`;
+    const uploadBody = Buffer.concat([
+      Buffer.from(formParts + fileHeader),
+      filePart.data,
+      Buffer.from(`\r\n--${b2}--`),
+    ]);
+
+    await httpsReq(uploadUrl, {
+      method: 'POST',
+      headers: { 'Content-Type': `multipart/form-data; boundary=${b2}`, 'Content-Length': uploadBody.length },
+    }, uploadBody);
+
+    // 3. انتظار اكتمال التحويل
+    let finished = null;
+    for (let i = 0; i < 25; i++) {
+      await new Promise(r => setTimeout(r, 2000));
+      const check  = await ccAPI('GET', `/v2/jobs/${job.id}`, null, apiKey);
+      const status = check.data.data.status;
+      if (status === 'finished') { finished = check.data.data; break; }
+      if (status === 'error')    throw new Error('فشل التحويل في CloudConvert');
     }
 
-    // Strategy 3: unoconv fallback
-    if (!converted) {
-      execSync(`unoconv -f docx -o "${outputPath}" "${inputPath}"`, { timeout: 55000, stdio: 'pipe' });
-      converted = fs.existsSync(outputPath);
-    }
+    if (!finished) throw new Error('انتهت مهلة التحويل');
 
-    if (!converted || !fs.existsSync(outputPath)) {
-      throw new Error('Conversion produced no output file');
-    }
-
-    const docxBuf = fs.readFileSync(outputPath);
-    const baseName = path.basename(filePart.filename, '.pdf');
+    // 4. تنزيل الملف
+    const exportTask = finished.tasks.find(t => t.name === 'export-file');
+    const fileUrl    = exportTask.result.files[0].url;
+    const dlRes      = await httpsReq(fileUrl, { method: 'GET' });
+    const baseName   = filePart.filename.replace(/\.pdf$/i, '');
 
     return {
       statusCode: 200,
       headers: {
         'Content-Type': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
         'Content-Disposition': `attachment; filename="${baseName}.docx"`,
+        'Access-Control-Allow-Origin': '*',
       },
-      body: docxBuf.toString('base64'),
+      body: dlRes.body.toString('base64'),
       isBase64Encoded: true,
     };
 
   } catch (err) {
-    console.error('Conversion error:', err);
-    return {
-      statusCode: 500,
-      body: JSON.stringify({ error: 'فشل تحويل الملف. تأكد من صحة الملف وحاول مجدداً.' }),
-    };
-  } finally {
-    try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch (_) {}
+    console.error('Error:', err);
+    return { statusCode: 500, body: JSON.stringify({ error: err.message || 'حدث خطأ غير متوقع' }) };
   }
 };

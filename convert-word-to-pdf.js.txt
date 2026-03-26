@@ -1,0 +1,69 @@
+const CloudConvert = require('cloudconvert');
+const FormData = require('form-data');
+
+exports.handler = async (event) => {
+  if (event.httpMethod !== 'POST') {
+    return { statusCode: 405, body: 'Method Not Allowed' };
+  }
+
+  // استخراج الملف من الطلب
+  const boundary = event.headers['content-type'].split('boundary=')[1];
+  const bodyBuf  = Buffer.from(event.body, event.isBase64Encoded ? 'base64' : 'utf8');
+  const parts    = parseMultipart(bodyBuf, boundary);
+  const filePart = parts.find(p => p.name === 'file');
+
+  if (!filePart) {
+    return { statusCode: 400, body: JSON.stringify({ error: 'لم يتم رفع أي ملف' }) };
+  }
+
+  const cloudConvert = new CloudConvert(process.env.CLOUDCONVERT_API_KEY);
+
+  try {
+    // 1. إنشاء مهمة تحويل
+    const job = await cloudConvert.jobs.create({
+      tasks: {
+        'upload-file': { operation: 'import/upload' },
+        'convert-file': {
+          operation:     'convert',
+          input:         'upload-file',
+          output_format: 'pdf',
+        },
+        'export-file': {
+          operation: 'export/url',
+          input:     'convert-file',
+        },
+      },
+    });
+
+    // 2. رفع الملف
+    const uploadTask = job.tasks.find(t => t.name === 'upload-file');
+    await cloudConvert.tasks.upload(uploadTask, filePart.data, filePart.filename);
+
+    // 3. انتظار اكتمال التحويل
+    const finished = await cloudConvert.jobs.wait(job.id);
+
+    // 4. تنزيل الملف المحوَّل
+    const exportTask = finished.tasks.find(t => t.name === 'export-file');
+    const fileUrl    = exportTask.result.files[0].url;
+
+    const response = await fetch(fileUrl);
+    const buffer   = Buffer.from(await response.arrayBuffer());
+
+    return {
+      statusCode: 200,
+      headers: {
+        'Content-Type':        'application/pdf',
+        'Content-Disposition': `attachment; filename="converted.pdf"`,
+      },
+      body:            buffer.toString('base64'),
+      isBase64Encoded: true,
+    };
+
+  } catch (err) {
+    console.error(err);
+    return {
+      statusCode: 500,
+      body: JSON.stringify({ error: 'فشل التحويل: ' + err.message }),
+    };
+  }
+};

@@ -1,0 +1,16 @@
+{
+  "name": "file-converter-app",
+  "version": "1.0.0",
+  "description": "Word ↔ PDF Converter - iPhone-optimized web app",
+  "private": true,
+  "scripts": {
+    "dev": "netlify dev",
+    "build": "echo 'Static site - no build step needed'"
+  },
+  "devDependencies": {
+    "netlify-cli": "^17.0.0"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  }
+}

@@ -1,0 +1,42 @@
+[build]
+  publish = "."
+  functions = "netlify/functions"
+
+[build.environment]
+  NODE_VERSION = "18"
+
+# Install LibreOffice for document conversion
+[build.processing]
+  skip_processing = false
+
+[[plugins]]
+  package = "@netlify/plugin-functions-install-core"
+
+# Function-level settings
+[functions]
+  node_bundler = "esbuild"
+  included_files = []
+
+# Increase timeout for conversion (max on free plan = 10s, paid = 26s)
+[functions."convert-word-to-pdf"]
+  timeout = 26
+
+[functions."convert-pdf-to-word"]
+  timeout = 26
+
+# Headers for security & mobile
+[[headers]]
+  for = "/*"
+  [headers.values]
+    X-Frame-Options = "DENY"
+    X-Content-Type-Options = "nosniff"
+    Referrer-Policy = "strict-origin-when-cross-origin"
+
+# Increase body size limit for file uploads (default is 1MB for functions)
+# Use Netlify Blobs or background functions for larger files if needed
+[[headers]]
+  for = "/.netlify/functions/*"
+  [headers.values]
+    Access-Control-Allow-Origin = "*"
+    Access-Control-Allow-Methods = "POST, OPTIONS"
+    Access-Control-Allow-Headers = "Content-Type"
